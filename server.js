@@ -331,8 +331,10 @@ app.get("/api/records/:id", (req, res) => {
      a.id as area_id, a.name as area_name,
      t.task_name, i.name as inspector_name,
      wo.id as work_order_id, wo.order_no, wo.status as work_order_status,
-     wo.assignee, wo.rectify_content, wo.rectify_remark, wo.rectified_at, wo.closed_at,
-     wo.rectify_photos
+     wo.assignee, wo.deadline, wo.rectify_round,
+     wo.rectify_content, wo.rectify_remark, wo.rectified_at, wo.closed_at,
+     wo.rectify_photos, wo.reviewer, wo.reviewed_at,
+     wo.review_water_score, wo.review_wear_score, wo.review_slip_score, wo.review_remark
      FROM inspection_records r
      LEFT JOIN intersections it ON r.intersection_id = it.id
      LEFT JOIN areas a ON it.area_id = a.id
@@ -362,6 +364,15 @@ app.get("/api/records/:id", (req, res) => {
     )
     .all(r.id, r.id);
 
+  let reviewRecords = [];
+  if (r.work_order_id) {
+    reviewRecords = db
+      .prepare(
+        `SELECT * FROM review_records WHERE work_order_id = ? ORDER BY rectify_round DESC, reviewed_at DESC`,
+      )
+      .all(r.work_order_id);
+  }
+
   res.json({
     code: 0,
     data: {
@@ -369,7 +380,10 @@ app.get("/api/records/:id", (req, res) => {
       photos: r.photos ? JSON.parse(r.photos) : [],
       rectify_photos: r.rectify_photos ? JSON.parse(r.rectify_photos) : [],
       level_label: LEVEL_CONFIG[r.hazard_level]?.label || r.hazard_level,
+      is_overdue: isOverdue(r.deadline, r.work_order_status),
+      overdue_days: getOverdueDays(r.deadline),
       merged_records: mergedList,
+      review_records: reviewRecords,
       audit_logs: auditLogs,
     },
   });
@@ -649,8 +663,26 @@ app.post("/api/records", (req, res) => {
   }
 });
 
+function isOverdue(deadline, status) {
+  if (!deadline || status === "closed") return false;
+  return dayjs().isAfter(dayjs(deadline));
+}
+
+function getOverdueDays(deadline) {
+  if (!deadline) return 0;
+  const diff = dayjs().diff(dayjs(deadline), "day");
+  return diff > 0 ? diff : 0;
+}
+
 app.get("/api/work-orders", (req, res) => {
-  const { hazard_level, status, area_id, page = 1, page_size = 20 } = req.query;
+  const {
+    hazard_level,
+    status,
+    area_id,
+    is_overdue,
+    page = 1,
+    page_size = 20,
+  } = req.query;
 
   let countSql = `SELECT COUNT(*) as cnt FROM work_orders wo
                   LEFT JOIN inspection_records r ON wo.record_id = r.id
@@ -687,9 +719,70 @@ app.get("/api/work-orders", (req, res) => {
   countSql += whereClause;
   dataSql += whereClause;
 
-  const { cnt } = db.prepare(countSql).get(...params);
+  let { cnt } = db.prepare(countSql).get(...params) || { cnt: 0 };
   const offset = (Number(page) - 1) * Number(page_size);
   dataSql += ` ORDER BY wo.created_at DESC LIMIT ? OFFSET ?`;
+  params.push(Number(page_size), offset);
+
+  let list = db
+    .prepare(dataSql)
+    .all(...params)
+    .map((x) => ({
+      ...x,
+      rectify_photos: x.rectify_photos ? JSON.parse(x.rectify_photos) : [],
+      level_label: LEVEL_CONFIG[x.hazard_level]?.label || x.hazard_level,
+      is_overdue: isOverdue(x.deadline, x.status),
+      overdue_days: getOverdueDays(x.deadline),
+    }));
+
+  if (is_overdue !== undefined) {
+    const overdueFlag =
+      is_overdue === "true" || is_overdue === 1 || is_overdue === "1";
+    list = list.filter((x) => x.is_overdue === overdueFlag);
+    cnt = list.length;
+  }
+
+  res.json({
+    code: 0,
+    data: {
+      list,
+      total: cnt,
+      page: Number(page),
+      page_size: Number(page_size),
+    },
+  });
+});
+
+app.get("/api/work-orders/overdue", (req, res) => {
+  const { area_id, page = 1, page_size = 20 } = req.query;
+
+  const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
+  let countSql = `SELECT COUNT(*) as cnt FROM work_orders wo
+                  LEFT JOIN inspection_records r ON wo.record_id = r.id
+                  LEFT JOIN intersections it ON r.intersection_id = it.id
+                  LEFT JOIN areas a ON it.area_id = a.id
+                  WHERE wo.status != 'closed' AND wo.deadline < ?`;
+  let dataSql = `SELECT wo.*, r.hazard_level, r.total_score, r.status as record_status,
+                 r.remark as record_remark, r.report_count,
+                 it.name as intersection_name, a.name as area_name, a.id as area_id,
+                 i.name as inspector_name
+                 FROM work_orders wo
+                 LEFT JOIN inspection_records r ON wo.record_id = r.id
+                 LEFT JOIN intersections it ON r.intersection_id = it.id
+                 LEFT JOIN areas a ON it.area_id = a.id
+                 LEFT JOIN inspectors i ON r.inspector_id = i.id
+                 WHERE wo.status != 'closed' AND wo.deadline < ?`;
+
+  const params = [now];
+  if (area_id) {
+    countSql += " AND a.id = ?";
+    dataSql += " AND a.id = ?";
+    params.push(area_id);
+  }
+
+  const { cnt } = db.prepare(countSql).get(...params);
+  const offset = (Number(page) - 1) * Number(page_size);
+  dataSql += ` ORDER BY wo.deadline ASC LIMIT ? OFFSET ?`;
   params.push(Number(page_size), offset);
 
   const list = db
@@ -699,6 +792,8 @@ app.get("/api/work-orders", (req, res) => {
       ...x,
       rectify_photos: x.rectify_photos ? JSON.parse(x.rectify_photos) : [],
       level_label: LEVEL_CONFIG[x.hazard_level]?.label || x.hazard_level,
+      is_overdue: true,
+      overdue_days: getOverdueDays(x.deadline),
     }));
 
   res.json({
@@ -714,21 +809,22 @@ app.get("/api/work-orders", (req, res) => {
 
 app.post("/api/work-orders/:id/assign", (req, res) => {
   const { id } = req.params;
-  const { assignee } = req.body;
+  const { assignee, deadline } = req.body;
   if (!assignee) return res.json({ code: 1, message: "整改责任人必填" });
+  if (!deadline) return res.json({ code: 1, message: "整改截止时间必填" });
 
   const order = db.prepare("SELECT * FROM work_orders WHERE id = ?").get(id);
   if (!order) return res.json({ code: 1, message: "工单不存在" });
 
   const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
   db.prepare(
-    `UPDATE work_orders SET assignee = ?, status = 'assigned', updated_at = ? WHERE id = ?`,
-  ).run(assignee, now, id);
+    `UPDATE work_orders SET assignee = ?, deadline = ?, status = 'assigned', updated_at = ? WHERE id = ?`,
+  ).run(assignee, deadline, now, id);
 
   writeAuditLog({
     work_order_id: id,
     action: "order_assign",
-    detail: `指派给：${assignee}`,
+    detail: `指派给：${assignee}，整改截止：${deadline}`,
   });
   res.json({ code: 0, data: { id: Number(id) } });
 });
@@ -747,7 +843,7 @@ app.post("/api/work-orders/:id/rectify", (req, res) => {
   db.prepare(
     `UPDATE work_orders SET 
      rectify_content = ?, rectify_photos = ?, rectify_remark = ?,
-     rectified_at = ?, status = 'rectified', updated_at = ?
+     rectified_at = ?, status = 'pending_review', updated_at = ?
      WHERE id = ?`,
   ).run(
     rectify_content,
@@ -761,9 +857,126 @@ app.post("/api/work-orders/:id/rectify", (req, res) => {
   writeAuditLog({
     work_order_id: id,
     action: "order_rectify",
-    detail: `提交整改：${rectify_content}`,
+    detail: `提交整改（第${order.rectify_round}轮）：${rectify_content}`,
   });
   res.json({ code: 0, data: { id: Number(id) } });
+});
+
+app.post("/api/work-orders/:id/review", (req, res) => {
+  const { id } = req.params;
+  const { reviewer, water_score, wear_score, slip_score, review_remark } =
+    req.body;
+
+  if (!reviewer) return res.json({ code: 1, message: "复查人必填" });
+  if (
+    water_score === undefined ||
+    wear_score === undefined ||
+    slip_score === undefined
+  ) {
+    return res.json({ code: 1, message: "积水、磨损、防滑三项打分必填" });
+  }
+
+  const order = db.prepare("SELECT * FROM work_orders WHERE id = ?").get(id);
+  if (!order) return res.json({ code: 1, message: "工单不存在" });
+  if (order.status !== "pending_review")
+    return res.json({ code: 1, message: "当前状态不可复查，需先提交整改" });
+
+  const total = Number(water_score) + Number(wear_score) + Number(slip_score);
+  const isPassed = total <= 1;
+  const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO review_records 
+       (work_order_id, rectify_round, reviewer, water_score, wear_score, slip_score, 
+        total_score, is_passed, review_remark, reviewed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      order.rectify_round,
+      reviewer,
+      Number(water_score),
+      Number(wear_score),
+      Number(slip_score),
+      total,
+      isPassed ? 1 : 0,
+      review_remark || null,
+      now,
+    );
+
+    if (isPassed) {
+      db.prepare(
+        `UPDATE work_orders SET 
+         reviewer = ?, reviewed_at = ?, 
+         review_water_score = ?, review_wear_score = ?, review_slip_score = ?,
+         review_remark = ?, status = 'review_passed', updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        reviewer,
+        now,
+        Number(water_score),
+        Number(wear_score),
+        Number(slip_score),
+        review_remark || null,
+        now,
+        id,
+      );
+      writeAuditLog({
+        work_order_id: id,
+        action: "order_review_pass",
+        detail: `复查通过（第${order.rectify_round}轮），打分：积水${water_score}、磨损${wear_score}、防滑${slip_score}，总分${total}${review_remark ? "，备注：" + review_remark : ""}`,
+      });
+    } else {
+      db.prepare(
+        `UPDATE work_orders SET 
+         reviewer = ?, reviewed_at = ?, 
+         review_water_score = ?, review_wear_score = ?, review_slip_score = ?,
+         review_remark = ?, rectify_round = rectify_round + 1,
+         rectify_content = NULL, rectify_photos = NULL, rectify_remark = NULL, rectified_at = NULL,
+         status = 're_review', updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        reviewer,
+        now,
+        Number(water_score),
+        Number(wear_score),
+        Number(slip_score),
+        review_remark || null,
+        now,
+        id,
+      );
+      writeAuditLog({
+        work_order_id: id,
+        action: "order_review_fail",
+        detail: `复查不通过，退回重改（第${order.rectify_round}轮→第${order.rectify_round + 1}轮），打分：积水${water_score}、磨损${wear_score}、防滑${slip_score}，总分${total}${review_remark ? "，备注：" + review_remark : ""}`,
+      });
+    }
+  });
+
+  try {
+    tx();
+    res.json({
+      code: 0,
+      data: {
+        id: Number(id),
+        is_passed: isPassed,
+        total_score: total,
+        rectify_round: isPassed ? order.rectify_round : order.rectify_round + 1,
+      },
+    });
+  } catch (e) {
+    res.json({ code: 1, message: e.message });
+  }
+});
+
+app.get("/api/work-orders/:id/reviews", (req, res) => {
+  const { id } = req.params;
+  const reviews = db
+    .prepare(
+      `SELECT * FROM review_records WHERE work_order_id = ? ORDER BY rectify_round DESC, reviewed_at DESC`,
+    )
+    .all(id);
+  res.json({ code: 0, data: reviews });
 });
 
 app.post("/api/work-orders/:id/close", (req, res) => {
@@ -774,12 +987,8 @@ app.post("/api/work-orders/:id/close", (req, res) => {
   if (!order) return res.json({ code: 1, message: "工单不存在" });
   if (order.status === "closed")
     return res.json({ code: 1, message: "工单已销号" });
-  if (
-    order.status !== "rectified" &&
-    order.status !== "assigned" &&
-    order.status !== "pending"
-  ) {
-    return res.json({ code: 1, message: "当前状态不可销号" });
+  if (order.status !== "review_passed") {
+    return res.json({ code: 1, message: "需复查通过后方可销号" });
   }
 
   const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
@@ -796,13 +1005,16 @@ app.post("/api/work-orders/:id/close", (req, res) => {
       work_order_id: id,
       record_id: order.record_id,
       action: "order_close",
-      detail: `销号完成${close_remark ? "：" + close_remark : ""}`,
+      detail: `销号完成（共${order.rectify_round}轮整改）${close_remark ? "：" + close_remark : ""}`,
     });
   });
 
   try {
     tx();
-    res.json({ code: 0, data: { id: Number(id) } });
+    res.json({
+      code: 0,
+      data: { id: Number(id), rectify_round: order.rectify_round },
+    });
   } catch (e) {
     res.json({ code: 1, message: e.message });
   }
@@ -810,7 +1022,7 @@ app.post("/api/work-orders/:id/close", (req, res) => {
 
 app.post("/api/work-orders/:id/reopen", (req, res) => {
   const { id } = req.params;
-  const { reopen_reason } = req.body;
+  const { reopen_reason, deadline } = req.body;
 
   const order = db.prepare("SELECT * FROM work_orders WHERE id = ?").get(id);
   if (!order) return res.json({ code: 1, message: "工单不存在" });
@@ -822,8 +1034,11 @@ app.post("/api/work-orders/:id/reopen", (req, res) => {
     db.prepare(
       `UPDATE work_orders SET status = 'pending', closed_at = NULL,
        rectify_content = NULL, rectify_photos = NULL, rectify_remark = NULL, rectified_at = NULL,
+       reviewer = NULL, reviewed_at = NULL, review_water_score = NULL,
+       review_wear_score = NULL, review_slip_score = NULL, review_remark = NULL,
+       deadline = ?, rectify_round = 1,
        updated_at = ? WHERE id = ?`,
-    ).run(now, id);
+    ).run(deadline || null, now, id);
 
     db.prepare(
       `UPDATE inspection_records SET status = 'pending_rectify', updated_at = ? WHERE id = ?`,
@@ -833,7 +1048,7 @@ app.post("/api/work-orders/:id/reopen", (req, res) => {
       work_order_id: id,
       record_id: order.record_id,
       action: "order_reopen",
-      detail: `重新打开${reopen_reason ? "：" + reopen_reason : ""}，已清空原有整改记录`,
+      detail: `重新打开${reopen_reason ? "：" + reopen_reason : ""}，已清空原有整改记录，整改轮次重置为1${deadline ? "，新截止时间：" + deadline : ""}`,
     });
   });
 
@@ -893,6 +1108,75 @@ app.get("/api/statistics", (req, res) => {
     )
     .all(...params);
 
+  const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
+  const orderWhereClauses = [];
+  const orderParams = [];
+  if (area_id) {
+    orderWhereClauses.push("a.id = ?");
+    orderParams.push(area_id);
+  }
+  if (start_date) {
+    orderWhereClauses.push("wo.created_at >= ?");
+    orderParams.push(start_date);
+  }
+  if (end_date) {
+    orderWhereClauses.push("wo.created_at <= ?");
+    orderParams.push(end_date + " 23:59:59");
+  }
+  const orderWhere = orderWhereClauses.length
+    ? "WHERE " + orderWhereClauses.join(" AND ")
+    : "";
+
+  const orderBaseJoin = `FROM work_orders wo
+                         LEFT JOIN inspection_records r ON wo.record_id = r.id
+                         LEFT JOIN intersections it ON r.intersection_id = it.id
+                         LEFT JOIN areas a ON it.area_id = a.id
+                         ${orderWhere}`;
+
+  const overdueCount = db
+    .prepare(
+      `SELECT COUNT(*) as cnt ${orderBaseJoin} AND wo.status != 'closed' AND wo.deadline < ?`,
+    )
+    .get(...orderParams, now).cnt;
+
+  const avgReviewRoundData = db
+    .prepare(
+      `SELECT wo.rectify_round, a.id as area_id, a.name as area_name
+       ${orderBaseJoin} AND wo.status = 'closed' AND wo.rectify_round IS NOT NULL`,
+    )
+    .all(...orderParams);
+
+  let totalRounds = 0;
+  let roundCount = 0;
+  const roundsByArea = {};
+  avgReviewRoundData.forEach((item) => {
+    totalRounds += item.rectify_round;
+    roundCount++;
+    if (!roundsByArea[item.area_id]) {
+      roundsByArea[item.area_id] = {
+        area_id: item.area_id,
+        area_name: item.area_name,
+        total_rounds: 0,
+        count: 0,
+      };
+    }
+    roundsByArea[item.area_id].total_rounds += item.rectify_round;
+    roundsByArea[item.area_id].count++;
+  });
+  const avgReviewRound =
+    roundCount > 0 ? Number((totalRounds / roundCount).toFixed(2)) : 0;
+
+  const avgReviewRoundByArea = {};
+  for (const [areaId, v] of Object.entries(roundsByArea)) {
+    avgReviewRoundByArea[areaId] = {
+      area_id: v.area_id,
+      area_name: v.area_name,
+      avg_review_round:
+        v.count > 0 ? Number((v.total_rounds / v.count).toFixed(2)) : 0,
+      closed_count: v.count,
+    };
+  }
+
   const byArea = db
     .prepare(
       `SELECT a.id as area_id, a.name as area_name,
@@ -907,13 +1191,32 @@ app.get("/api/statistics", (req, res) => {
      ORDER BY a.id`,
     )
     .all(...params)
-    .map((ar) => ({
-      ...ar,
-      close_rate:
-        ar.total_count > 0
-          ? Number(((ar.closed_count / ar.total_count) * 100).toFixed(1))
-          : 0,
-    }));
+    .map((ar) => {
+      const areaOverdue = db
+        .prepare(
+          `SELECT COUNT(*) as cnt FROM work_orders wo
+           LEFT JOIN inspection_records r ON wo.record_id = r.id
+           LEFT JOIN intersections it ON r.intersection_id = it.id
+           WHERE it.area_id = ? AND wo.status != 'closed' AND wo.deadline < ?`,
+        )
+        .get(ar.area_id, now).cnt;
+
+      const areaRoundData = avgReviewRoundByArea[ar.area_id] || {
+        avg_review_round: 0,
+        closed_count: 0,
+      };
+
+      return {
+        ...ar,
+        close_rate:
+          ar.total_count > 0
+            ? Number(((ar.closed_count / ar.total_count) * 100).toFixed(1))
+            : 0,
+        overdue_count: areaOverdue,
+        avg_review_round: areaRoundData.avg_review_round,
+        closed_with_review_count: areaRoundData.closed_count,
+      };
+    });
 
   const byOverlength = db
     .prepare(
@@ -979,6 +1282,18 @@ app.get("/api/statistics", (req, res) => {
     )
     .get().cnt;
 
+  const pendingReviewCount = db
+    .prepare(
+      `SELECT COUNT(*) as cnt FROM work_orders WHERE status = 'pending_review'`,
+    )
+    .get().cnt;
+
+  const reReviewCount = db
+    .prepare(
+      `SELECT COUNT(*) as cnt FROM work_orders WHERE status = 're_review'`,
+    )
+    .get().cnt;
+
   res.json({
     code: 0,
     data: {
@@ -987,6 +1302,10 @@ app.get("/api/statistics", (req, res) => {
       pending_rectify_count:
         byStatus.find((s) => s.status === "pending_rectify")?.count || 0,
       reported_count: byStatus.find((s) => s.status === "reported")?.count || 0,
+      pending_review_count: pendingReviewCount,
+      re_review_count: reReviewCount,
+      overdue_count: overdueCount,
+      avg_review_round: avgReviewRound,
       overall_close_rate:
         totalCount > 0
           ? Number(
@@ -999,6 +1318,7 @@ app.get("/api/statistics", (req, res) => {
           : 0,
       avg_rectify_cycle_days: avgCycle,
       avg_cycle_by_area: avgCycleByArea,
+      avg_review_round_by_area: Object.values(avgReviewRoundByArea),
       merged_count: mergedCount,
       by_level: byLevel.map((l) => ({
         level: l.level,
@@ -1013,6 +1333,7 @@ app.get("/api/statistics", (req, res) => {
 });
 
 app.get("/api/dashboard", (req, res) => {
+  const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
   const areas = db.prepare("SELECT * FROM areas ORDER BY id").all();
   const pendingTasks = db
     .prepare(
@@ -1055,8 +1376,60 @@ app.get("/api/dashboard", (req, res) => {
     .all()
     .map((o) => ({
       ...o,
+      rectify_photos: o.rectify_photos ? JSON.parse(o.rectify_photos) : [],
       level_label: LEVEL_CONFIG[o.hazard_level]?.label || o.hazard_level,
+      is_overdue: isOverdue(o.deadline, o.status),
+      overdue_days: getOverdueDays(o.deadline),
     }));
+
+  const overdueOrders = db
+    .prepare(
+      `SELECT wo.*, it.name as intersection_name, a.name as area_name
+     FROM work_orders wo
+     LEFT JOIN inspection_records r ON wo.record_id = r.id
+     LEFT JOIN intersections it ON r.intersection_id = it.id
+     LEFT JOIN areas a ON it.area_id = a.id
+     WHERE wo.status != 'closed' AND wo.deadline < ?
+     ORDER BY wo.deadline ASC`,
+    )
+    .all(now)
+    .map((o) => ({
+      ...o,
+      rectify_photos: o.rectify_photos ? JSON.parse(o.rectify_photos) : [],
+      level_label: LEVEL_CONFIG[o.hazard_level]?.label || o.hazard_level,
+      is_overdue: true,
+      overdue_days: getOverdueDays(o.deadline),
+    }));
+
+  const pendingReviewOrders = db
+    .prepare(
+      `SELECT wo.*, it.name as intersection_name, a.name as area_name
+     FROM work_orders wo
+     LEFT JOIN inspection_records r ON wo.record_id = r.id
+     LEFT JOIN intersections it ON r.intersection_id = it.id
+     LEFT JOIN areas a ON it.area_id = a.id
+     WHERE wo.status = 'pending_review'
+     ORDER BY wo.updated_at DESC`,
+    )
+    .all()
+    .map((o) => ({
+      ...o,
+      rectify_photos: o.rectify_photos ? JSON.parse(o.rectify_photos) : [],
+      level_label: LEVEL_CONFIG[o.hazard_level]?.label || o.hazard_level,
+      is_overdue: isOverdue(o.deadline, o.status),
+      overdue_days: getOverdueDays(o.deadline),
+    }));
+
+  const stats = db
+    .prepare(
+      `SELECT 
+       (SELECT COUNT(*) FROM work_orders WHERE status != 'closed' AND deadline < ?) as overdue_count,
+       (SELECT COUNT(*) FROM work_orders WHERE status = 'pending_review') as pending_review_count,
+       (SELECT COUNT(*) FROM work_orders WHERE status = 're_review') as re_review_count,
+       (SELECT COUNT(*) FROM work_orders WHERE status = 'closed') as closed_count,
+       (SELECT COUNT(*) FROM work_orders) as total_count`,
+    )
+    .get(now);
 
   res.json({
     code: 0,
@@ -1065,6 +1438,15 @@ app.get("/api/dashboard", (req, res) => {
       pending_tasks: pendingTasks,
       recent_records: recentRecords,
       high_level_orders: highLevelOrders,
+      overdue_orders: overdueOrders,
+      pending_review_orders: pendingReviewOrders,
+      stats: {
+        overdue_count: stats.overdue_count,
+        pending_review_count: stats.pending_review_count,
+        re_review_count: stats.re_review_count,
+        closed_count: stats.closed_count,
+        total_count: stats.total_count,
+      },
     },
   });
 });
@@ -1081,19 +1463,36 @@ app.listen(PORT, () => {
   console.log(`📁 上传目录: ${uploadDir}`);
   console.log(`💾 数据库: ${path.join(__dirname, "data", "crosscheck.db")}`);
   console.log("\n📋 主要接口:");
-  console.log("  GET  /api/dashboard              - 仪表盘概览");
-  console.log("  GET  /api/areas                  - 片区列表");
-  console.log("  GET  /api/tasks                  - 排查任务");
-  console.log("  POST /api/tasks/:id/claim        - 领取任务");
-  console.log("  GET  /api/records                - 排查记录列表");
-  console.log("  GET  /api/records/:id            - 记录详情");
-  console.log("  POST /api/records                - 提交排查记录");
-  console.log("  POST /api/records/:id/reopen     - 重新打开记录");
-  console.log("  POST /api/upload                 - 上传照片");
-  console.log("  GET  /api/work-orders            - 隐患工单");
-  console.log("  POST /api/work-orders/:id/assign - 指派工单");
-  console.log("  POST /api/work-orders/:id/rectify- 提交整改");
-  console.log("  POST /api/work-orders/:id/close  - 销号");
-  console.log("  POST /api/work-orders/:id/reopen - 重新打开工单");
-  console.log("  GET  /api/statistics             - 统计分析\n");
+  console.log(
+    "  GET  /api/dashboard                    - 仪表盘概览（含超期预警、待复查）",
+  );
+  console.log("  GET  /api/areas                        - 片区列表");
+  console.log("  GET  /api/tasks                        - 排查任务");
+  console.log("  POST /api/tasks/:id/claim              - 领取任务");
+  console.log("  GET  /api/records                      - 排查记录列表");
+  console.log(
+    "  GET  /api/records/:id                  - 记录详情（含复查记录）",
+  );
+  console.log("  POST /api/records                      - 提交排查记录");
+  console.log("  POST /api/records/:id/reopen           - 重新打开记录");
+  console.log("  POST /api/upload                       - 上传照片");
+  console.log(
+    "  GET  /api/work-orders                  - 隐患工单（支持is_overdue筛选）",
+  );
+  console.log("  GET  /api/work-orders/overdue          - 超期预警列表");
+  console.log(
+    "  POST /api/work-orders/:id/assign       - 指派工单（需传deadline）",
+  );
+  console.log(
+    "  POST /api/work-orders/:id/rectify      - 提交整改（进入待复查）",
+  );
+  console.log(
+    "  POST /api/work-orders/:id/review       - 复查打分（达标销号/不达标重改）",
+  );
+  console.log("  GET  /api/work-orders/:id/reviews      - 复查历史记录");
+  console.log("  POST /api/work-orders/:id/close        - 销号（需复查通过）");
+  console.log("  POST /api/work-orders/:id/reopen       - 重新打开工单");
+  console.log(
+    "  GET  /api/statistics                   - 统计分析（含超期数、平均复查轮次）\n",
+  );
 });
