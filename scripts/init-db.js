@@ -43,6 +43,7 @@ function initTables() {
       description TEXT,
       created_at TEXT NOT NULL,
       assigned_at TEXT,
+      updated_at TEXT,
       FOREIGN KEY (area_id) REFERENCES areas(id),
       FOREIGN KEY (inspector_id) REFERENCES inspectors(id)
     );
