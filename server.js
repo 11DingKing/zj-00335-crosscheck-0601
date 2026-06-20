@@ -688,7 +688,7 @@ app.get("/api/work-orders", (req, res) => {
                   LEFT JOIN inspection_records r ON wo.record_id = r.id
                   LEFT JOIN intersections it ON r.intersection_id = it.id
                   LEFT JOIN areas a ON it.area_id = a.id
-                  WHERE 1=1`;
+                  WHERE r.merged_record_id IS NULL`;
   let dataSql = `SELECT wo.*, r.hazard_level, r.total_score, r.status as record_status,
                  r.remark as record_remark, r.report_count,
                  it.name as intersection_name, a.name as area_name, a.id as area_id,
@@ -698,7 +698,7 @@ app.get("/api/work-orders", (req, res) => {
                  LEFT JOIN intersections it ON r.intersection_id = it.id
                  LEFT JOIN areas a ON it.area_id = a.id
                  LEFT JOIN inspectors i ON r.inspector_id = i.id
-                 WHERE 1=1`;
+                 WHERE r.merged_record_id IS NULL`;
 
   const params = [];
   const where = [];
@@ -761,7 +761,8 @@ app.get("/api/work-orders/overdue", (req, res) => {
                   LEFT JOIN inspection_records r ON wo.record_id = r.id
                   LEFT JOIN intersections it ON r.intersection_id = it.id
                   LEFT JOIN areas a ON it.area_id = a.id
-                  WHERE wo.status != 'closed' AND wo.deadline < ?`;
+                  WHERE wo.status != 'closed' AND wo.deadline < ?
+                    AND r.merged_record_id IS NULL`;
   let dataSql = `SELECT wo.*, r.hazard_level, r.total_score, r.status as record_status,
                  r.remark as record_remark, r.report_count,
                  it.name as intersection_name, a.name as area_name, a.id as area_id,
@@ -771,7 +772,8 @@ app.get("/api/work-orders/overdue", (req, res) => {
                  LEFT JOIN intersections it ON r.intersection_id = it.id
                  LEFT JOIN areas a ON it.area_id = a.id
                  LEFT JOIN inspectors i ON r.inspector_id = i.id
-                 WHERE wo.status != 'closed' AND wo.deadline < ?`;
+                 WHERE wo.status != 'closed' AND wo.deadline < ?
+                   AND r.merged_record_id IS NULL`;
 
   const params = [now];
   if (area_id) {
@@ -1063,7 +1065,7 @@ app.post("/api/work-orders/:id/reopen", (req, res) => {
 app.get("/api/statistics", (req, res) => {
   const { area_id, start_date, end_date } = req.query;
 
-  const whereClauses = [];
+  const whereClauses = ["r.merged_record_id IS NULL"];
   const params = [];
   if (area_id) {
     whereClauses.push("a.id = ?");
@@ -1077,9 +1079,7 @@ app.get("/api/statistics", (req, res) => {
     whereClauses.push("r.created_at <= ?");
     params.push(end_date + " 23:59:59");
   }
-  const where = whereClauses.length
-    ? "WHERE " + whereClauses.join(" AND ")
-    : "";
+  const where = "WHERE " + whereClauses.join(" AND ");
 
   const baseJoin = `FROM inspection_records r
                     LEFT JOIN intersections it ON r.intersection_id = it.id
@@ -1087,15 +1087,12 @@ app.get("/api/statistics", (req, res) => {
                     ${where}`;
 
   const totalCount = db
-    .prepare(
-      `SELECT COUNT(*) as cnt ${baseJoin} AND r.merged_record_id IS NULL`,
-    )
+    .prepare(`SELECT COUNT(*) as cnt ${baseJoin}`)
     .get(...params).cnt;
 
   const byLevel = db
     .prepare(
       `SELECT r.hazard_level as level, COUNT(*) as count ${baseJoin}
-     AND r.merged_record_id IS NULL
      GROUP BY r.hazard_level`,
     )
     .all(...params);
@@ -1103,13 +1100,12 @@ app.get("/api/statistics", (req, res) => {
   const byStatus = db
     .prepare(
       `SELECT r.status, COUNT(*) as count ${baseJoin}
-     AND r.merged_record_id IS NULL
      GROUP BY r.status`,
     )
     .all(...params);
 
   const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
-  const orderWhereClauses = [];
+  const orderWhereClauses = ["r.merged_record_id IS NULL"];
   const orderParams = [];
   if (area_id) {
     orderWhereClauses.push("a.id = ?");
@@ -1123,9 +1119,7 @@ app.get("/api/statistics", (req, res) => {
     orderWhereClauses.push("wo.created_at <= ?");
     orderParams.push(end_date + " 23:59:59");
   }
-  const orderWhere = orderWhereClauses.length
-    ? "WHERE " + orderWhereClauses.join(" AND ")
-    : "";
+  const orderWhere = "WHERE " + orderWhereClauses.join(" AND ");
 
   const orderBaseJoin = `FROM work_orders wo
                          LEFT JOIN inspection_records r ON wo.record_id = r.id
@@ -1186,7 +1180,6 @@ app.get("/api/statistics", (req, res) => {
      SUM(CASE WHEN r.hazard_level = 'high' THEN 1 ELSE 0 END) as high_count,
      SUM(CASE WHEN r.is_overlength = 1 THEN 1 ELSE 0 END) as overlength_count
      ${baseJoin}
-     AND r.merged_record_id IS NULL
      GROUP BY a.id, a.name
      ORDER BY a.id`,
     )
@@ -1197,7 +1190,8 @@ app.get("/api/statistics", (req, res) => {
           `SELECT COUNT(*) as cnt FROM work_orders wo
            LEFT JOIN inspection_records r ON wo.record_id = r.id
            LEFT JOIN intersections it ON r.intersection_id = it.id
-           WHERE it.area_id = ? AND wo.status != 'closed' AND wo.deadline < ?`,
+           WHERE it.area_id = ? AND wo.status != 'closed' AND wo.deadline < ?
+             AND r.merged_record_id IS NULL`,
         )
         .get(ar.area_id, now).cnt;
 
@@ -1223,7 +1217,6 @@ app.get("/api/statistics", (req, res) => {
       `SELECT r.is_overlength, COUNT(*) as count,
      SUM(CASE WHEN r.status = 'closed' THEN 1 ELSE 0 END) as closed_count
      ${baseJoin}
-     AND r.merged_record_id IS NULL
      GROUP BY r.is_overlength`,
     )
     .all(...params)
@@ -1237,12 +1230,13 @@ app.get("/api/statistics", (req, res) => {
 
   const cycleData = db
     .prepare(
-      `SELECT r.id, r.created_at, wo.closed_at, a.name as area_name
+      `SELECT r.id, r.created_at, wo.closed_at, a.id as area_id, a.name as area_name
      FROM inspection_records r
      LEFT JOIN work_orders wo ON wo.record_id = r.id
      LEFT JOIN intersections it ON r.intersection_id = it.id
      LEFT JOIN areas a ON it.area_id = a.id
      WHERE r.status = 'closed' AND wo.closed_at IS NOT NULL
+       AND r.merged_record_id IS NULL
      ${area_id ? " AND a.id = ?" : ""}
      ${start_date ? " AND r.created_at >= ?" : ""}
      ${end_date ? " AND r.created_at <= ?" : ""}
@@ -1260,10 +1254,14 @@ app.get("/api/statistics", (req, res) => {
       if (days >= 0) {
         totalCycles += days;
         validCount++;
-        if (!cyclesByArea[c.area_name])
-          cyclesByArea[c.area_name] = { sum: 0, count: 0 };
-        cyclesByArea[c.area_name].sum += days;
-        cyclesByArea[c.area_name].count++;
+        if (!cyclesByArea[c.area_id])
+          cyclesByArea[c.area_id] = {
+            area_name: c.area_name,
+            sum: 0,
+            count: 0,
+          };
+        cyclesByArea[c.area_id].sum += days;
+        cyclesByArea[c.area_id].count++;
       }
     });
     avgCycle =
@@ -1271,8 +1269,8 @@ app.get("/api/statistics", (req, res) => {
   }
 
   const avgCycleByArea = {};
-  for (const [name, v] of Object.entries(cyclesByArea)) {
-    avgCycleByArea[name] =
+  for (const [areaId, v] of Object.entries(cyclesByArea)) {
+    avgCycleByArea[v.area_name] =
       v.count > 0 ? Number((v.sum / v.count).toFixed(1)) : 0;
   }
 
@@ -1284,13 +1282,17 @@ app.get("/api/statistics", (req, res) => {
 
   const pendingReviewCount = db
     .prepare(
-      `SELECT COUNT(*) as cnt FROM work_orders WHERE status = 'pending_review'`,
+      `SELECT COUNT(*) as cnt FROM work_orders wo
+     LEFT JOIN inspection_records r ON wo.record_id = r.id
+     WHERE wo.status = 'pending_review' AND r.merged_record_id IS NULL`,
     )
     .get().cnt;
 
   const reReviewCount = db
     .prepare(
-      `SELECT COUNT(*) as cnt FROM work_orders WHERE status = 're_review'`,
+      `SELECT COUNT(*) as cnt FROM work_orders wo
+     LEFT JOIN inspection_records r ON wo.record_id = r.id
+     WHERE wo.status = 're_review' AND r.merged_record_id IS NULL`,
     )
     .get().cnt;
 
@@ -1371,6 +1373,7 @@ app.get("/api/dashboard", (req, res) => {
      LEFT JOIN intersections it ON r.intersection_id = it.id
      LEFT JOIN areas a ON it.area_id = a.id
      WHERE wo.hazard_level IN ('high', 'critical') AND wo.status != 'closed'
+       AND r.merged_record_id IS NULL
      ORDER BY wo.created_at DESC`,
     )
     .all()
@@ -1390,6 +1393,7 @@ app.get("/api/dashboard", (req, res) => {
      LEFT JOIN intersections it ON r.intersection_id = it.id
      LEFT JOIN areas a ON it.area_id = a.id
      WHERE wo.status != 'closed' AND wo.deadline < ?
+       AND r.merged_record_id IS NULL
      ORDER BY wo.deadline ASC`,
     )
     .all(now)
@@ -1409,6 +1413,7 @@ app.get("/api/dashboard", (req, res) => {
      LEFT JOIN intersections it ON r.intersection_id = it.id
      LEFT JOIN areas a ON it.area_id = a.id
      WHERE wo.status = 'pending_review'
+       AND r.merged_record_id IS NULL
      ORDER BY wo.updated_at DESC`,
     )
     .all()
@@ -1423,11 +1428,21 @@ app.get("/api/dashboard", (req, res) => {
   const stats = db
     .prepare(
       `SELECT 
-       (SELECT COUNT(*) FROM work_orders WHERE status != 'closed' AND deadline < ?) as overdue_count,
-       (SELECT COUNT(*) FROM work_orders WHERE status = 'pending_review') as pending_review_count,
-       (SELECT COUNT(*) FROM work_orders WHERE status = 're_review') as re_review_count,
-       (SELECT COUNT(*) FROM work_orders WHERE status = 'closed') as closed_count,
-       (SELECT COUNT(*) FROM work_orders) as total_count`,
+       (SELECT COUNT(*) FROM work_orders wo
+         LEFT JOIN inspection_records r ON wo.record_id = r.id
+         WHERE wo.status != 'closed' AND wo.deadline < ? AND r.merged_record_id IS NULL) as overdue_count,
+       (SELECT COUNT(*) FROM work_orders wo
+         LEFT JOIN inspection_records r ON wo.record_id = r.id
+         WHERE wo.status = 'pending_review' AND r.merged_record_id IS NULL) as pending_review_count,
+       (SELECT COUNT(*) FROM work_orders wo
+         LEFT JOIN inspection_records r ON wo.record_id = r.id
+         WHERE wo.status = 're_review' AND r.merged_record_id IS NULL) as re_review_count,
+       (SELECT COUNT(*) FROM work_orders wo
+         LEFT JOIN inspection_records r ON wo.record_id = r.id
+         WHERE wo.status = 'closed' AND r.merged_record_id IS NULL) as closed_count,
+       (SELECT COUNT(*) FROM work_orders wo
+         LEFT JOIN inspection_records r ON wo.record_id = r.id
+         WHERE r.merged_record_id IS NULL) as total_count`,
     )
     .get(now);
 
